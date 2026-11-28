@@ -1,5 +1,22 @@
 # exl3xpu: EXL3 inference on Intel Arc (Battlemage) via vLLM XPU.
-FROM intel/llm-scaler-vllm:0.26.0-b2@sha256:52218ad85513ab6686d4c090c83c2bd8c5b02423c63aa4dabd41837fe641fe3b
+#
+# The 0.31 base ships 2026.1 SYCL runtimes only (libsycl.so.9 under /opt/venv/lib;
+# its /opt/venv/include header tree is mixed — old sycl/ internal ABI + new
+# unified-runtime/ refs — and cannot compile host code that binds to the 2026.1
+# runtime). PyPI carries no DPC++ compiler package and apt.repos.intel.com no
+# longer serves one, so the genuine 2026.1 compiler toolkit (icpx 2026.1 +
+# matching headers) is carried in from intel/oneapi:2026.1.0-devel (same
+# 2026.1.x line as the wheel runtime intel_sycl_rt 2026.1.1). _C.so is compiled
+# with icpx 2026.1 and linked against the wheel runtime's libsycl.so.9 — one SYCL
+# host runtime per process (two libsycl majors each open their own Level Zero
+# context, and the first kernel submit through the older one segfaults;
+# kebab-x5 B70 canary, 2026-11-27).
+# The 2025.3 tree (from the 0.26 base) stays in the image for 0.26-world builds.
+FROM intel/llm-scaler-vllm:0.26.0-b2@sha256:52218ad85513ab6686d4c090c83c2bd8c5b02423c63aa4dabd41837fe641fe3b AS oneapi-compiler
+FROM docker.io/intel/oneapi:2026.1.0-devel-ubuntu22.04 AS oneapi-2026
+FROM intel/llm-scaler-vllm:0.31.0-b1-experimental@sha256:a397e04d66494637862b1927ee92ab4dd8b2f03f0dc9d359ec9536959a88e704
+COPY --from=oneapi-compiler /opt/intel/oneapi /opt/intel/oneapi
+COPY --from=oneapi-2026 /opt/intel/oneapi /opt/intel/oneapi-2026
 WORKDIR /opt/exl3xpu
 COPY pyproject.toml ./
 COPY exl3xpu ./exl3xpu
@@ -9,25 +26,14 @@ COPY models ./models
 COPY bench ./bench
 COPY tests ./tests
 RUN bash scripts/build_ext.sh && pip install --no-deps --no-build-isolation -e . \
- && python3 -c "from importlib.metadata import entry_points as e; assert any(x.name=='exl3xpu' for x in e(group='vllm.general_plugins'))"
-# vLLM mamba overlapping-state-copy race (fixed upstream by
-# vllm-project/vllm#50729, merged 2026-08-17 as a02cfcc) is not in the pinned
-# base: intel/llm-scaler-vllm:0.26.0-b2 ships vLLM 568afb3a1 (2026-07-27),
-# before that merge. Left-shift mamba/conv-state copies overlap within the same
-# physical block and the tiled load/store loop corrupts conv state (field
-# symptom: tool-call arguments that are not valid JSON). This overlay applies
-# the minimal pin-preserving barrier fix at build time
-# (is_left_overlap + tl.debug_barrier, two kernels). It is idempotent: once
-# the base is re-pinned to vLLM >= a02cfcc the grep passes and the patch step
-# is skipped, and the overlay can be dropped. Evidence:
+  && python3 -c "from importlib.metadata import entry_points as e; assert any(x.name=='exl3xpu' for x in e(group='vllm.general_plugins'))"
+# The vLLM mamba overlapping-state-copy race (vllm-project/vllm#50729, merged
+# 2026-08-17 as a02cfcc) is in this base natively: vLLM 0.31.0+xpu.llmscaler
+# ships mamba_utils.py with is_left_overlap (2 hits) + tl.debug_barrier (1 hit),
+# verified in-image 2026-11-28. The 0.26-era build-time overlay that carried
+# this fix (docker/patches/mamba-50729-barrier.patch, kept in-tree as
+# historical record) was dropped with the re-pin. Evidence:
 # docs/mamba-50729-evidence.md.
-COPY docker/patches/mamba-50729-barrier.patch /tmp/mamba-50729-barrier.patch
-RUN MAMBA="$(python3 -c 'import vllm.v1.worker.mamba_utils as m; print(m.__file__)' 2>/dev/null | tail -1)" \
-    && test -f "$MAMBA" \
-    && { grep -q is_left_overlap "$MAMBA" || patch "$MAMBA" < /tmp/mamba-50729-barrier.patch; } \
-    && rm -f /tmp/mamba-50729-barrier.patch \
-    && grep -q is_left_overlap "$MAMBA" \
-    && echo "exl3xpu: mamba overlap-copy barrier (vllm-project/vllm#50729) present in $MAMBA"
 ENV MODELS_DIR=/models
 ENTRYPOINT ["python3", "scripts/serve.py"]
 CMD ["models/qwen3.8-27b-exl3-4.00bpw", "--gpu", "0"]
