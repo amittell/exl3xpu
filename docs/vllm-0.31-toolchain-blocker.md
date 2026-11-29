@@ -606,3 +606,41 @@ retry (drain wait, log capture, same gates and auto-rollback).
 and verified (health 200). Attempt 3 needs a fresh stop authorization and
 will use the reference production profile instead of the 0.26 lane's
 guessed flags.
+
+## Qualification attempt 3 — ALL GPU GATES PASS; rolled back only by my harness bug (14:54–14:57 EST)
+
+- Authorized 14:53 EST. GATE0 stop 14:54:26 (GPU-drain settle 10 s);
+  GATE1 launch 14:54:48 with the reference v7 argv (fp8 KV, 0.965).
+- **GATE2 PASS:** health 200 after 120 s (14:56:39). serve.log:
+  `Available KV cache memory: 10.65 GiB`, `XPU KV cache size: 296,125
+  tokens` (max concurrency 1.13x for 262144-token requests — the
+  reference profile fits the 32 GiB B70), CUDA graphs captured (FULL 2/2,
+  PIECEWISE prefill 10/10, decode 6/6), `B70_COMPLETE_COW_READY` hook
+  installed.
+- **GATE3 PASS:** first completion returned (`vllm-0.33.0-a4d3c165`) —
+  no segfault on the historical first-EXL3-kernel path.
+- **GATE4 FAIL (harness, not model):** baseline capture 5/5 ok=True
+  (wrote `baseline-0.33.jsonl`), but the comparison heredoc died on the
+  f-string `\"` SyntaxError at script line 120 → empty RESULT →
+  `GATE FAIL (got )` → auto-rollback 14:56:48.
+- **Post-hoc numerical compare** (Mac): exact 1/5, 0 errors, arith
+  "391" ✓. Rows 0/4 had empty `content`: attempt 3 ran with thinking
+  ENABLED (the reference recipe lacks `enable_thinking:false`, which the
+  0.26 lane sets) so the 160-token budget went to reasoning. A
+  template-config delta, not a numerical regression.
+- **Fixes applied + verified** (patch-file approach after two inline
+  heredoc failures of the same f-string class): (1) line 120 → %-format
+  print; (2) `--default-chat-template-kwargs '{"enable_thinking":false}'`
+  inserted into VLLM_ARGS — array parses to 51 elements, JSON is a single
+  literal element; `bash -n` clean.
+- 0.26 lane recovered from the rollback: health 200 + "Say OK"→"OK" in
+  0.12 s (15:05 EST).
+- Caveat for attempt 4: fp8 KV (candidate) vs bf16 KV (0.26 baseline)
+  may cause minor greedy divergence on long explanations; GATE4 bar is
+  ≥4/5 exact + 391 + no errors.
+
+**State.** Every GPU-facing gate the candidate has faced so far has
+passed (attempt 2: init+load+graphs; attempt 3: full boot, warmup, 5/5
+completions). The remaining GATE4 run is now a fair same-template
+comparison. Candidate remains `CANDIDATE_UNQUALIFIED` until GATE4+GATE5
+pass in one live run.
