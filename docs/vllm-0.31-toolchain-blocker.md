@@ -484,3 +484,51 @@ launch the candidate image on the B70 with the same EXL3 model, numerical
 comparison against the re-captured 0.26 greedy baseline, EXL3 SYCL kernel
 check (the path that segfaulted in the .9 world), serving test; then flip the
 lane to 0.33. Production flip = separate GPUFarm GitOps step.
+
+## Qualification attempt 1 — FAILURE + diagnosis (11:55 EST)
+
+User authorized the qualification stop at 11:50 EST ("stop, qualify, flip on
+pass, auto-rollback on any gate failure"). Attempt 1 ran
+`qual-033.sh` on kebab-x5 at 11:55 EST:
+
+- **GATE0** 11:55 EST: 0.26 lane stopped cleanly (xe refcnt 3; port 8091
+  down).
+- **GATE1** 11:55:17 EST: candidate container `b70-qual-033` launched
+  (`vllm serve /models …` with the lane's flags, port 8093).
+- **GATE FAIL** 11:56:58 EST: container had exited within ~90 s — before
+  any model load. Auto-rollback removed it and restarted the 0.26 lane;
+  lane healthy again by 12:01 EST (health 200, serving completions).
+  No new xe dmesg entries; no GPU fault.
+- **Process flaw:** the failure path removed the container before capturing
+  `podman logs`, so GATE1's exact death signature was lost. Fixed: the
+  script now captures container logs every poll and again before removal,
+  and waits for the GPU context to drain (xe refcnt stable + old container
+  gone, up to 90 s) after the stop instead of a fixed 5 s.
+
+**Diagnosis (lane up, enumeration-only probes, no kernels):**
+
+1. CPU-only repro: any `vllm serve` invocation in the candidate image
+   crashes at arg-parse with `RuntimeError: Failed to infer device type`
+   (`vllm/config/device.py:55`) when no XPU is visible — even `--help`.
+2. Fresh probe containers with `--device card0 + renderD129` but
+   **without** `--group-add keep-groups`: `torch.xpu.device_count() == 0`
+   in BOTH images (including the working 0.26 image) — the container root
+   lacks the host `render` group, so the ICR cannot open the render node
+   and silently reports zero devices.
+3. Same probes **with** `--group-add keep-groups`, lane running:
+   - 0.26 image (torch 2.12.0+xpu): `xpu_avail: True count: 1`
+   - 0.33 candidate (torch 2.15.0+xpu, ICR 2026.2.0-863):
+     `xpu_avail: True count: 1`
+
+   Both exited cleanly in <45 s; no new GPU dmesg; lane unaffected.
+4. So the candidate's GPU stack (torch 2.15 + ICR 2026.2.0-863) enumerates
+   this B70 correctly. GATE1's launch **did** include keep-groups, so the
+   remaining suspect is teardown timing: GATE1 started 11 s after the stop,
+   while the old engine's Ze context was still draining (the 11:30 EST stop
+   produced a BCS CAT error during teardown — the same family). A fresh
+   `zeInit` racing the teardown sees 0 devices → vllm's arg-parse crash.
+
+**State.** Candidate remains `CANDIDATE_UNQUALIFIED`
+(`sha256:8f59238fb929…`). 0.26 lane running and verified. The next attempt
+needs a fresh stop authorization; the script fixes above make it safe to
+retry (drain wait, log capture, same gates and auto-rollback).
