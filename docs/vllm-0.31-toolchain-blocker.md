@@ -238,3 +238,117 @@ GEMM and, because `exl3_sdpa`/`exl3_sdpa_len` are registered only under
 `#ifdef EXL3_DNNL` (`csrc/exl3_ops.sycl:776-781`), the **FA2 prefill fallback**
 for fp8-KV (`exl3xpu/fp8kv_prefill.py:31` guards with `hasattr`). Correctness is
 unaffected; prefill throughput is expected to be lower than the 0.26 lane.
+
+## canary e, ESIMD probes, ICR A/B, external references (2026-11-29, times EST)
+
+Condition 4 above ("SATISFIED", remaining step canary e) is **RETRACTED**:
+the canary ran and failed, and follow-on probes show the failure is
+runtime-generation, not compiler.
+
+### canary e, attempt 1 — 02:09–02:17 EST (one authorized lane stop)
+
+Self-built 7.0.0 (`59bccf31`) mode-4 `_C.so` (sha `915c434b…`, NEEDED only
+`libsycl.so.9`) deployed to `localhost/exl3xpu-031e:031e`; vLLM engine-core
+warmup, first `exl3_linear` submit → identical segfault as canaries c and d:
+
+```
+!!!!!!! Segfault encountered !!!!!!!
+sycl::_V1::detail::DeviceKernelInfo::setCompileTimeInfoIfNeeded(CompileTimeKernelInfoTy const&)
+  ← ProgramManager::getDeviceKernelInfo
+  ← handler::setDeviceKernelInfo<exl3::HadInQ8WgKernel<half,8,6>>
+  ← wrap_kernel<...nd_range<1>&>   ← exl3_linear(...)   ← torch dispatcher
+```
+
+Auto-rollback to the proven 0.26 image; lane health 200 at 02:17:18 EST.
+**All three 7.x-line compilers (2026.1.0, 2026.2.0, self-built 59bccf31)
+crash the same wheel `libsycl.so.9` on the same function** — compiler choice
+does not fix the 0.31 world. The single authorized stop is spent.
+
+### Probe-coverage correction (measurement discipline)
+
+The stage-3 `SUBMIT_PROBE_PASS` covered only a trivial `range<1>`
+item-parallel kernel (no `nd_range`, no ESIMD, no properties). Its
+"layout-compatible" claim was an overclaim; host-code ABI compatibility
+(load, symbols, runtime mapping) is proven, ESIMD compile-time-info
+compatibility is not.
+
+### Minimal work-group / ESIMD probes (02:30–02:52 EST), lane UP, Ze multiplexing
+
+Self-built 7.0.0 binary linked only to wheel `libsycl.so.9` (RUNPATH
+`/work/wheelrt`), run in the 0.31 base image with B70 render node. Results
+by kernel class:
+
+| kernel | result |
+|---|---|
+| trivial `range<1>` item-parallel | PASS |
+| plain non-ESIMD `nd_range<1>` work-group (512/8) | **HANG** — host 100% CPU spin in runtime wait, killed at ≥100 s; no xe/GPU reset; lane unaffected |
+| ESIMD kernel (`slm_init`, `block_load/store<float,128>`, `hmax`, `barrier`, 2-arg `nd_range` submit) | completed without segfault; first run produced all-zeros output (probe sizing bug: global=64 instead of 512 — partially a harness error, retest pending) |
+| real `_C.so` `exl3_linear` (canaries c/d/e) | SEGFAULT in `setCompileTimeInfoIfNeeded` |
+
+So in the `.9` world on B70: work-group dispatch is broken for every 7.x
+compiler (segfault on real ESIMD kernels, hang on plain work-groups,
+zeros on simple ESIMD), while trivial item-parallel works.
+
+### ICR A/B — 02:52 EST
+
+Measured ICR (Level Zero driver) per world:
+
+| world | ICR in image | libze | loader |
+|---|---|---|---|
+| 0.26 lane (production, WORKS) | 26.14.37833 (PPA) | 1.28.2 | — |
+| 0.31 base (`libsycl.so.9`, BROKEN) | 26.27.39122 | 1.32.0 | `libur_loader.so.0` (UR 1.5.6), linked by `libsycl.so.9` |
+| host kebab-x5 (Ubuntu 24.04, kernel 7.0.0-43) | 26.05.37020 | — | not visible to containers |
+
+Forcing the 26.14 driver into the `.9` world via `LD_LIBRARY_PATH`
+(override verified by the device-name change: `Intel(R) Graphics [0xe223]`
+vs the in-image 26.27's `Intel(R) Arc(TM) Pro B70 Graphics`; the older ICR
+has no B70 product-name entry): the probe **HANGED identically** after the
+device line (100 s timeout, killed). ICR generation (26.14 vs 26.27) does
+not change the `.9`-world outcome; the discriminator is the SYCL runtime
+generation (`.8` works, `.9` does not), not the Ze driver.
+
+### External references (RELAYED — public repos, unverified on this host)
+
+- gist `savvadesogle/2f551f61…` (2026-08-09): B70 + vLLM + oneAPI 2026.1
+  works with ICR 26.22.x, triton-xpu 3.7.2, GPTQ/AutoRound int4 — **without
+  exl3xpu's ESIMD `_C.so`** (no EXL3 path).
+- `github.com/Danmoreng/intel-b70-qwen38-vllm` @ `0356a370`: "direct vLLM
+  XPU build" on the **official vLLM 0.33.0 XPU image** — PyTorch 2.15.0+xpu /
+  Triton XPU 3.9.0, icpx 2026.2.0-863, SYCL runtime 2026.2.0 / PTI 1.2.1,
+  **ICR 26.40.40196.8**, oneDNN 3.14.2, host kernel/DRM unchanged (userspace
+  in-image). Status: "qualified production recipe, **deployed as EXL3 v8 on
+  2026-11-15**" (image `sha256:131dd9e1…`); release receipt: nine-stage
+  qualification, 70 waves / 124 requests, operator acceptance, v7 rollback
+  preflight passed, "the official XPU base replaces the old local upgrade
+  chain", "the open sporadic BCS GPU fault is not claimed fixed."
+- `github.com/Danmoreng/intel-b70-inkling2-mini-vllm`: second model
+  (Inkling-2-Mini EXL3 4bpw) on the same runtime image; benchmarks
+  2026-11-22/23.
+- Provenance: GitHub user `Danmoreng` (id 9203330, account since 2014, 55
+  public repos); the public profile does not confirm a fleet-seat
+  identity, but the configuration (qwen3.8, B70, EXL3 v7/v8, DSpark,
+  180 W) matches fleet work.
+
+The only public B70 + EXL3 working reference is a **2026.2.0 SYCL world**,
+not the 0.31 / 2026.1.1 (`.9`) world.
+
+### Conclusion and decision
+
+Measured on this host, 2026-11-29:
+
+1. The 0.31 wheel `.9` runtime's work-group/ESIMD path is broken on B70
+   for every 7.x compiler tested, including Intel's own prebuilt `_C.so`;
+   trivial item-parallel works; ICR generation is not the variable.
+2. The goal's premise (a self-built matching 59bccf31 compiler fixes the
+   segfault) is **falsified by canary e**.
+3. A qualified public 0.33 / 2026.2.0 / ICR 26.40 recipe for the same
+   model class exists (relay, unverified here).
+
+Decision required: (a) pivot to the 0.33 direct-XPU recipe on this host
+(build is GPU-free, ~3 h; qualification needs GPU access and the recipe
+calls for exclusive GPU during model tests — lane stop); (b) continue
+`.9`-world diagnosis (remaining pairing: `.9` runtime + ICR 26.40; plus an
+Intel bug report — the minimal repros above make one fileable) and keep the
+lane on 0.26; (c) declare the 0.31 world permanently blocked for B70 and
+stay on 0.26. The one authorized lane stop is spent; options (a) and any
+further canary need fresh authorization.
