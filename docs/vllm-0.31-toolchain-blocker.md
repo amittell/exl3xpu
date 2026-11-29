@@ -532,3 +532,77 @@ pass, auto-rollback on any gate failure"). Attempt 1 ran
 (`sha256:8f59238fb929…`). 0.26 lane running and verified. The next attempt
 needs a fresh stop authorization; the script fixes above make it safe to
 retry (drain wait, log capture, same gates and auto-rollback).
+
+## Qualification attempt 2 — KV-cache sizing failure, NOT a GPU failure (14:38–14:40 EST)
+
+- Authorized 14:37 EST ("stop and retry qualification now").
+- Timeline (EST): GATE0 stopped the 0.26 lane 14:38:30; the new GPU-drain
+  settle (attempt-1 fix) held only **10 s** (xe refcnt 2, stable, old
+  container gone) before GATE1 launched the candidate at 14:38:51 on port
+  8093 — this time with the 0.26 lane's flags (bf16 KV,
+  `gpu_memory_utilization 0.94`, `max_model_len 262144`).
+- **How far the 0.33 engine got:** EngineCore initialized 14:39:23
+  (`quantization=exl3`, `device_config=xpu`); the EXL3 model loaded;
+  "Using the fused XPU kernel for top-p & top-k sampling"; CUDA-graph
+  capture completed (PIECEWISE 7/7, FULL 2/2). The first-EXL3-kernel path
+  that segfaulted in the old 0.9 world passed.
+- **Failure 14:40:20:** `ValueError` — serving 262144 context at bf16 KV
+  needs 16.35 GiB; at 0.94 utilization only 9.03 GiB was left; vLLM's
+  estimated max context ≈ 142272. Root cause: my ad-hoc flags (copied from
+  the 0.26 lane) are not the 0.33 world's production profile — the 0.33
+  footprint (weights + full/piecewise cudagraphs + int8-prefill buffers)
+  is ~7 GiB larger than 0.26's at KV-allocation time.
+- Auto-rollback: candidate removed, 0.26 lane restarted, health 200 by
+  14:45; no new xe dmesg. Log evidence preserved this time:
+  `/home/alexm/direct-xpu/qual-033/serve-final.log` (new per-poll log
+  capture worked).
+
+## Reference production profile v7 extracted (attempt-3 recipe)
+
+- The reference's strict production launcher
+  (`scripts/run-server-exl3.py`) pins policy
+  `b70-qwen38-exl3-production-v7` = **vllm 0.33.0 + torch 2.15.0+xpu** —
+  exactly our candidate's runtime pair — and its
+  `native_library_sha256` (f1e57d96…) matches our build-14 native
+  artifact. The candidate image rebuilds the reference's own image line.
+- Exact argv extracted by running the in-image
+  `serve.vllm_argv(profile)` on the candidate (CPU-only, lane running):
+  `serve /models --served-model-name qwen3.8-27b-exl3-b70 --host 0.0.0.0
+  --port 8100 --dtype float16 --max-model-len 262144 --kv-cache-dtype fp8
+  --gpu-memory-utilization 0.965 --max-num-seqs 16
+  --max-num-batched-tokens 4096 --scheduler-reserve-full-isl
+  --watermark 0.0 --enable-prefix-caching --mamba-cache-mode align
+  --speculative-config '{"method":"mtp","num_speculative_tokens":3}'
+  --limit-mm-per-prompt '{"image":32,"video":4}'
+  --mm-processor-kwargs '{"max_pixels":4194304}'
+  --enable-auto-tool-choice --tool-call-parser qwen3_xml
+  --reasoning-parser qwen3
+  --reasoning-config '{"reasoning_start_str":"think","reasoning_end_str":"think"}'
+  --override-generation-config '{"max_new_tokens":16384}'
+  --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,24,32,40,48,56,64]}'
+  --block-size 1792 --prefix-match-unit 128
+  --long-prefill-token-threshold 0`
+  Key deltas vs the 0.26 lane: **fp8 KV** (16.35 → ~8.2 GiB), **0.965**
+  utilization, FULL_DECODE_ONLY graphs, MTP spec decode (3 tokens),
+  block_size 1792, `tool-call-parser qwen3_xml` (not `qwen3_coder`).
+- Env: `VLLM_WORKER_MULTIPROC_METHOD=spawn`; `EXL3_KV_BLOCK_EXACT=0`;
+  `EXL3_ONEDNN_ATTN=0`; `EXL3_INT8_PREFILL=1`; `EXL3_GUARDED_ATTN=1`;
+  `EXL3_GUARDED_PREFILL=1`; `EXL3_M04_LIBRARY=/opt/exl3xpu/m04/m04.so`
+  (sha d44e2264…); `EXL3_DRAFT_VOCAB` → image-baked copy (host model dir
+  lacks draft_vocab.json); `ZE_AFFINITY_MASK=0`; image defaults incl.
+  `EXL3_SDPA_CACHE_CAPACITY=64`.
+- Deliberately omitted: `--middleware request_defaults.ChatDefaults`
+  (image `runtime/` is empty; the reference mounts a host repo `runtime/`;
+  the 0.26 lane has no middleware either) and `--revision` (offline local
+  model).
+- The reference's optional RAM-KV overlay
+  (`config/production_ram_kv.json`, default 12 GiB CPU, `--memory 23g`) is
+  not part of the plain profile; fp8 KV should fit in the 32 GiB B70
+  alone (8.2 GiB < ~10.4 GiB headroom at 0.965).
+- Attempt 3: `qual-033.sh` GATE1 patched to the reference argv/env (bash
+  arrays, `bash -n` clean); GATE2–5 and auto-rollback unchanged.
+
+**State.** Candidate remains `CANDIDATE_UNQUALIFIED`. 0.26 lane running
+and verified (health 200). Attempt 3 needs a fresh stop authorization and
+will use the reference production profile instead of the 0.26 lane's
+guessed flags.
