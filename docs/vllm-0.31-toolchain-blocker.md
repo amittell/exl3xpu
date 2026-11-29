@@ -429,3 +429,55 @@ in build.json + image-id, then seek the single fresh lane-stop authorization
 for GPU qualification (numerical check, EXL3 SYCL kernel check, serving test)
 and the flip of the lane to this image. Nothing in this pivot touches the
 running 0.26 lane.
+
+## Build 14 COMPLETE + lane incident + recovery (2026-11-29, times EST)
+
+**Build 14: `BUILT_CPU_CHECKED_GPU_UNTESTED` (finished 09:03 EST, duration
+2 h 57 m — within the 3 h deadline).**
+- Image `local/b70-qwen38-vllm:direct-xpu-development` =
+  `sha256:8f59238fb929337feef576cb6a9969a340967398f36916f0d60efcd659d7baa7`
+  (image-id file matches), 23.7 GB, LABEL `CANDIDATE_UNQUALIFIED`,
+  `gpu_tests_executed: false`, `production_changed: false`, git_commit
+  `0356a370`, git_dirty true (D1 only).
+- In-build CPU gates: `native_smoke: PASS` (19 ops; artifact sha256
+  `f1e57d96…`), `native_artifact: PASS` (torch 2.15.0+xpu), final verdict
+  `CPU_IMPORT_AND_SOURCE_CHECKS_PASS_GPU_UNTESTED` (vllm 0.33.0,
+  model_loaded false). `install.py` + `check-image.py` (six driver dpkg
+  gates) + exl3xpu editable install all executed in the candidate stage
+  (STEP 21/25).
+- Deviation D1 (compiler `/opt/intel` from the official oneAPI 2026.2.0-devel
+  image, exact `2026.2.0-863`) worked end-to-end: oneDNN + EXL3 MB4/K4 + M04
+  + PTI compiled with icpx 2026.2.0-863 inside the 4-core/6 GiB cap.
+
+**Lane incident (0.26 world): a GPU hard fault at 02:29 EST correlated with
+the probe phase wedged the production lane engine.**
+- dmesg 07:29:41 UTC (02:29 EST): `Engine memory CAT error [18]:
+  class=ccs, logical_mask: 0x1, guc_id=22`, `Timedout job … in
+  esimd_probe [3282881]` (the hung WG/ESIMD probe run), Xe device coredump
+  created (deleted 03:30 EST), then 5× `exec queue reset detected`
+  (02:29:42–49) — the known open sporadic BCS GPU-fault family.
+- The lane (Ze-multiplexed; container restarted 02:13 EST after canary e)
+  survived the resets but its engine wedged: chat completions hung ≥120 s
+  each from ~06:13 EST while `/health` kept answering 200 (frontend only).
+  EngineCore forensics 06:26 EST: 179 threads, 164 in `futex_do_wait` /
+  11 in `ep_poll` — blocked on GPU events, not spinning.
+- Detection gap: `/health` 200 ≠ engine liveness. The 06:13 EST baseline
+  capture (five greedy prompts) caught it; that JSONL (all timeouts) was
+  discarded.
+- **Recovery (user authorized 11:29 EST):** `systemctl --user restart
+  kebab-x5-b70-exl3`. Wedged container stopped (SIGKILL at the 90 s
+  timeout), new container active (running) since 11:33:06 EST (16:33:06
+  UTC). Warmup completion + baseline re-capture in progress.
+
+**Lessons.** (1) Lane health checks must include a timed completion, not
+just `/health`. (2) A killed probe process does not abort a queued GPU job —
+the 02:29 fault proves it; future probes need a short GPU timeout, immediate
+`podman kill`, and a before/after dmesg diff. (3) The sporadic GPU fault
+remains open (open in the reference deployment too); the restarted lane now
+runs a fresh Ze context.
+
+**Next.** GPU qualification stop (separate fresh user authorization):
+launch the candidate image on the B70 with the same EXL3 model, numerical
+comparison against the re-captured 0.26 greedy baseline, EXL3 SYCL kernel
+check (the path that segfaulted in the .9 world), serving test; then flip the
+lane to 0.33. Production flip = separate GPUFarm GitOps step.
