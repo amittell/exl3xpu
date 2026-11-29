@@ -1,9 +1,13 @@
 # vLLM 0.31 rebase: toolchain blocker (2026-11-28 → 2026-11-29)
 
-The 0.31 re-pin (branch `vllm-0.31-rebase`) is **shelved, not abandoned**: the code
-and build recipe are complete and verified as far as possible without a matching
-toolchain, and the lane runs the proven 0.26 image, where mamba #50729 is already
-active (barrier overlay), so there is no correctness gap.
+The 0.31 re-pin (branch `vllm-0.31-rebase`) is **unblocked as of
+2026-11-29**: the matching self-built toolchain exists (build 13,
+`59bccf31`), the differential submit gate passed, and the mode-4
+`_C.so` rebuild passes GATE0–GATE3 (`ALL-GATES-PASS`). One step
+remains before the rebase lands: canary e, which requires a fresh
+lane-stop authorization. Until then the lane runs the proven 0.26
+image, where mamba #50729 is already active (barrier overlay), so
+there is no correctness gap.
 
 ## Why 0.31 needs a special build
 
@@ -78,7 +82,7 @@ is the expected signature. Both cross-release bets — 2026.1.0 headers ↔
 `2026.1.0-devel` and `2026.2.0-devel`), but its **source state is public**
 and was identified on 2026-11-29 — build 13 below.
 
-## Build 13: matching source state identified — self-built toolchain (in progress)
+## Build 13: matching source state identified — self-built toolchain
 
 The `intel_sycl_rt-2026.1.1` wheel runtime self-declares its build as
 `2026.1.1.20260724` (strings evidence). Querying the SYCL release line
@@ -119,6 +123,89 @@ wheel-runtime link) plus the three static gates (NEEDED single
 load/ops/runtime-map); (c) canary e, requiring fresh lane-stop
 authorization.
 
+### Build 13 status (as of 2026-11-29)
+
+- **Toolchain: built.** `icpx`/`dpclang++` compiled from `59bccf31` on
+  kebab-x5 (`/home/alexm/dpcpp700`, install tree `toolchain/`):
+  `DPC++ compiler 7.0.0 build based on: clang version 22.1.0`. One
+  additional documented deviation: the NVPTX libdevice cannot be
+  fetched in-tree, so `SYCLLibdevice.cmake:92` was patched to
+  `if (FALSE)` (XPU-only build; patch kept in `src/llvm` for any
+  reconfigure). `toolchain/bin` ships `dpclang++` (symlink → `dpllvm`,
+  valid executable) and **no** `icpx`; the mode-4 recipe therefore
+  resolves the compiler as `icpx` first with a `dpclang++` fallback.
+- **Differential gate (pipeline step a): PASSED.** Submit-probe run 6,
+  compiled with the self-built compiler and linked against the
+  wheel's `libsycl.so.9` only (single-runtime map, `ZES_ENABLE_SYSMAN=1`,
+  B70 `card0`/`renderD129`, production lane left running the whole
+  time): `probe[0]=2.0`, `SUBMIT_PROBE_PASS`. Self-built 7.0.0 headers
+  + wheel 2026.1.1 runtime are layout-compatible on the exact crash
+  path (`setCompileTimeInfoIfNeeded`); the canary c/d crashes are
+  specific to public-toolkit-built `_C.so`.
+- **Mode-4 `_C.so` rebuild (pipeline step b): GATE0–GATE3 ALL PASS
+  (2026-11-29).** First attempt was blocked at GATE0 by a bug in the
+  recipe itself (incident section below); the rerun against commit
+  `05a3544` completed in 46 s: `_C.so` (1,128,696 B) built with
+  `dpclang++`, `NEEDED` single-runtime `libsycl.so.9` (GATE1),
+  `ldd -r` zero undefined (GATE2), in-process probe green
+  (`load_library`, core ops present, `exl3_supported` true/false as
+  expected, `exl3_sdpa` absent under `EXL3_NO_DNNL=1` as designed,
+  single `libsycl.so.9` map) (GATE3). Lane health 200 pre and post;
+  the production lane was never stopped. Remaining step: canary e
+  (fresh lane-stop authorization).
+
+## GATE0 incident: transposed `ICPX_BIN` variable name (resolved 2026-11-29)
+
+GATE0 (`bash scripts/build_ext.sh` inside the 0.31 image, `EXL3_TC`
+set) exited with `build_ext.sh: no executable icpx or dpclang++ under
+/host/dpcpp700/toolchain/bin` even though the toolchain's
+`bin/dpclang++` is a valid executable symlink (verified `test -x` rc=0
+on the host and through the mounted container view). The `bash -x`
+trace showed the line-69 tests expanding to the line-62 default
+(`icpx`) or to empty, as if the line-68/69 assignments never happened.
+
+The first diagnosis — and several hours of it — went wrong. The
+symptom (assignment immediately followed by a same-name reference
+seeing a stale/empty value) is the signature of a hidden or lookalike
+byte in the script, so the file was audited byte-by-byte in decimal,
+reproduced under bash 3.2/5.2/5.3 and zsh on three machines (host,
+container image, Mac), and a typed-vs-repo-line matrix (w5–w9,
+m4–m5) was run. Every "clean" reading of the decimal lists was
+pattern-matched by the reader against the expected name and missed a
+transposition: committed lines 68 and 69 assigned to `IPCX_BIN` —
+bytes `I P C X _ B I N` (73 80 67 88 95 66 73 78) — while every
+reference (line-69 tests, line-70 echo, lines 103/120/125) reads
+`ICPX_BIN` (`I C P X`, 73 67 80 88 …). The inner test therefore always
+evaluated the line-62 default (or nothing), the compound fallback
+assigned to the *other* transposed name, and the recipe exited 1.
+No shell, byte, mount, or environment was at fault; the anomaly was
+fully explained by the transposition.
+
+The deciding check was programmatic, not visual: counting both 8-byte
+keys in the committed blob (`git show eed24ef:scripts/build_ext.sh`)
+gave **typo=2, clean=7** (typos at line 68 and in the line-69
+compound; no other file in the tree contains either variant). Fix
+commit `05a3544` is a byte-exact `replace` of the two transposed
+occurrences with occurrence-count assertions (2→0, 7→9), no
+re-typing of the name. Post-fix precheck on a fresh clone of
+`05a3544` with the real toolchain path:
+
+```
++ ICPX_BIN=/home/alexm/dpcpp700/toolchain/bin/icpx
++ '[' -x /home/alexm/dpcpp700/toolchain/bin/icpx ']'
++ ICPX_BIN=/home/alexm/dpcpp700/toolchain/bin/dpclang++
++ '[' -x /home/alexm/dpcpp700/toolchain/bin/dpclang++ ']'
++ echo 'build_ext.sh: mode 4 self-built compiler: /home/alexm/dpcpp700/toolchain/bin/dpclang++'
+rc=0
+```
+
+Lesson (measurement discipline): an expected 8-character name read out
+of a long decimal/od list by eye is one transposition away from being
+wrong, and the typo survived because every check in the chain
+(xtrace, od, `find()`, md5, shell matrix) was either consistent with
+the transposition or was itself pattern-read. The fix is asserted by
+byte counts, not by reading the bytes.
+
 ## Unblock conditions (any one)
 
 1. Intel ships a **2026.1.1-matching compiler** (toolkit image or headers
@@ -129,8 +216,11 @@ authorization.
 3. the 2026.1.1 internal ABI turns out to be shimmable (evidence so far says
    no: two independent public header sets fail at the same in-runtime
    location), or
-4. the self-built compiler from the matching source state (build 13,
-   `59bccf31`, in progress) passes the differential submit gate.
+4. **SATISFIED (2026-11-29):** the self-built compiler from the matching
+   source state (build 13, `59bccf31`) passed the differential submit
+   gate (probe run 6, `SUBMIT_PROBE_PASS`) and the mode-4 `_C.so`
+   rebuild passes GATE0–GATE3 (`ALL-GATES-PASS`, commit `05a3544`).
+   Remaining deployment step: canary e (fresh lane-stop authorization).
 
 Recipe when unblocked: `docker/Dockerfile` stages the compiler toolkit via
 `COPY --from=docker.io/intel/oneapi:…` (current attempt: `2026.2.0-devel-ubuntu22.04`),
