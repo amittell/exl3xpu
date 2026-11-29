@@ -352,3 +352,80 @@ Intel bug report — the minimal repros above make one fileable) and keep the
 lane on 0.26; (c) declare the 0.31 world permanently blocked for B70 and
 stay on 0.26. The one authorized lane stop is spent; options (a) and any
 further canary need fresh authorization.
+
+### Pivot execution: build 14 (2026-11-29, times EST)
+
+**Decision.** At 05:55 the user chose option (a): pivot to the 0.33/2026.2.0
+direct-XPU recipe, rebuilt from public sources. The Danmoreng repos are NOT
+ours (user ruling 05:55) — they serve only as the public reference; the build
+below runs on the public repo `Danmoreng/intel-b70-qwen38-vllm` @ `0356a370`,
+cloned to `kebab-x5:/home/alexm/direct-xpu/qwen38` (detached, clean tree
+before our one-file deviation, recorded below).
+
+**Preflight (measured, 05:56–05:59).** kebab-x5: 1.8 TB free, 32 cores,
+183 GB RAM, podman 5.7.0 (no docker CLI), host Python 3.14.4. `podman build`
+verified to support every flag the wrapper's exact command uses
+(`--force-rm`, `-m/--memory`, `--memory-swap`, `--cpu-quota`, `--iidfile`);
+a user-level shim `~/bin/docker -> /usr/bin/podman` (no system change) lets
+`scripts/build-engine.py` run unmodified. Egress to every locked host measured
+200: github.com (ICR 26.40.40196.8 + IGC 2.42.6 debs, vllm_xpu_kernels
+0.1.17.1 wheel), codeload.github.com (oneDNN 4db2846, pti-gpu 25a77ed,
+sycl-tla 7b56b93, vllm-xpu-kernels 6a1ec18), download-r2.pytorch.org
+(torch-2.15.0+xpu-cp312 wheel), pypi.org, archive.ubuntu.com,
+registry-1.docker.io. `--prepare-only` ran clean at 05:59: `CONTEXT_READY`,
+2.4 GB downloaded and checksum-verified, manifest sha256
+`760a54d3…d4350d48` recorded in build.json.
+
+**Blocker found: Intel's oneAPI apt repo is globally dead (06:00).**
+`apt.repos.intel.com/oneapi/dists/…` returns S3 `AccessDenied` (HTTP 403)
+for every dist path probed (`oneapi/InRelease`, `oneapi/Release`,
+`oneapi/main/binary-amd64/Packages`, `noble/InRelease`, `oneapi_2026/InRelease`)
+while the GPG-key path on the same host returns 200. Reproduced from two
+networks (kebab-x5 and the Mac) — this is an Intel-side repository
+reorganization since the reference build (2026-11-14), not a fleet egress
+problem. The reference Dockerfile's
+`apt-get install intel-oneapi-compiler-dpcpp-cpp-2026.2=2026.2.0-863`
+therefore cannot run as written.
+
+**Deviation D1 (compiler source), logged in the Dockerfile itself.**
+The compiler is taken from Intel's official
+`intel/oneapi:2026.2.0-devel-ubuntu22.04` image (Docker Hub) via a new
+`compiler-src` stage and `COPY --from=compiler-src /opt/intel /opt/intel`,
+replacing the apt key/repo/install lines (net +7/−5 lines, dated comment in
+file). Measured equivalence: `dpkg -l` in that image shows
+`ii intel-oneapi-compiler-dpcpp-cpp-2026.2 2026.2.0-863 amd64` — the exact
+build the lock pins. The image is Ubuntu 22.04.5/glibc 2.35 with
+`/opt/intel/oneapi/setvars.sh` present; the vLLM base (measured: Ubuntu
+24.04.5, glibc 2.39, Python 3.12.3, torch 2.14.0+xpu, NO `/opt/intel`,
+`/opt/ucx` present) is forward-compatible and the COPY is a clean install.
+The base's newer UCX is deliberately preserved (Dockerfile comment: "Preserve
+the base's newer CCL/runtime components" — we do not copy `/opt/ucx`).
+build.json records `git_dirty: true` because of this one file. No other
+recipe element changed; all wheels/debs/tarballs remain lock-pinned.
+
+**Launch.** 06:04 first attempt hit the wrapper's own guard
+(`out.mkdir(exist_ok=False)` — the prepare-only directory already existed;
+by design, to protect prior results). Prep dir moved aside, downloads reused
+via `--download-cache`, relaunched 06:06. build.json: `BUILDING`, tag
+`local/b70-qwen38-vllm:direct-xpu-development`, started 12:06:24+01:00
+(= 06:06 EST), 3 h effective deadline (wrapper Berlin 22:45 close-phase check
+passed; headroom ≈ 10 h at launch). Build is GPU-free (image build only, no
+device attach); the lane stayed up and healthy (200) throughout, last check
+06:08.
+
+**Progress at 06:08.** runtime-base complete: locked torch 2.15.0+xpu /
+vllm_xpu_kernels 0.1.17.1 wheels installed, triton-xpu 3.9.0, intel-sycl-rt /
+dpcpp-cpp-rt 2026.2.0, intel-pti 1.2.1, torchvision 0.29.2+xpu,
+transformers 5.22.2 (the lock's compatibility-exception pin); all six driver
+debs sha256-verified and installed at exact locked versions (ICR
+26.40.40196.8, GMM 22.10.2, IGC 2.42.6). native-build at STEP 3/13: the
+`/opt/intel` compiler copy (deviation D1). Remaining: oneDNN + EXL3 MB4/K4 +
+M04 + PTI compiles (the ~2.5 h core, 4-core/6 GiB capped), candidate stage
+with in-build `install.py` + `check-image.py` (CPU self-checks incl. the six
+driver dpkg versions).
+
+**Next.** Build ETA ≈ 09:10 EST. On completion: verify `BUILT_CPU_CHECKED_GPU_UNTESTED`
+in build.json + image-id, then seek the single fresh lane-stop authorization
+for GPU qualification (numerical check, EXL3 SYCL kernel check, serving test)
+and the flip of the lane to this image. Nothing in this pivot touches the
+running 0.26 lane.
