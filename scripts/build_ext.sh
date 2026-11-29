@@ -65,8 +65,8 @@ SYCL_LIB_DIR_SRC=""
 if [ -n "${EXL3_TC:-}" ]; then
   [ -d $EXL3_TC/include/sycl ] || { echo "build_ext.sh: EXL3_TC=$EXL3_TC set but no $EXL3_TC/include/sycl (toolchain not installed?)" >&2; exit 1; }
   [ -n "$SYCL_RT" ] || { echo "build_ext.sh: mode 4 (EXL3_TC) requires the wheel runtime world (/opt/venv/lib/libsycl.so.9); SYCL_RT unset" >&2; exit 1; }
-  IPCX_BIN=$EXL3_TC/bin/icpx
-  [ -x "$ICPX_BIN" ] || { IPCX_BIN=$EXL3_TC/bin/dpclang++; [ -x "$ICPX_BIN" ] || { echo "build_ext.sh: no executable icpx or dpclang++ under $EXL3_TC/bin" >&2; exit 1; }; }
+  ICPX_BIN=$EXL3_TC/bin/icpx
+  [ -x "$ICPX_BIN" ] || { ICPX_BIN=$EXL3_TC/bin/dpclang++; [ -x "$ICPX_BIN" ] || { echo "build_ext.sh: no executable icpx or dpclang++ under $EXL3_TC/bin" >&2; exit 1; }; }
   echo "build_ext.sh: mode 4 self-built compiler: $ICPX_BIN"
   SYCL_INC="-I$EXL3_TC/include"
   [ -d $EXL3_TC/include/unified-runtime ] && SYCL_INC="$SYCL_INC -I$EXL3_TC/include/unified-runtime"
