@@ -4,16 +4,21 @@
 # its /opt/venv/include header tree is mixed — old sycl/ internal ABI + new
 # unified-runtime/ refs — and cannot compile host code that binds to the 2026.1
 # runtime). PyPI carries no DPC++ compiler package and apt.repos.intel.com no
-# longer serves one, so the genuine 2026.1 compiler toolkit (icpx 2026.1 +
-# matching headers) is carried in from intel/oneapi:2026.1.0-devel (same
-# 2026.1.x line as the wheel runtime intel_sycl_rt 2026.1.1). _C.so is compiled
-# with icpx 2026.1 and linked against the wheel runtime's libsycl.so.9 — one SYCL
-# host runtime per process (two libsycl majors each open their own Level Zero
+# longer serves one, so a genuine compiler toolkit is carried in as a build stage
+# and _C.so is linked against the wheel runtime's libsycl.so.9 — one SYCL host
+# runtime per process (two libsycl majors each open their own Level Zero
 # context, and the first kernel submit through the older one segfaults;
-# kebab-x5 B70 canary, 2026-11-27).
+# kebab-x5 B70 canary a/b, 2026-11-27).
+# Toolkit choice history: icpx 2026.1.0 (intel/oneapi:2026.1.0-devel) exported the
+# same libsycl.so.9 SONAME and all host symbols the wheel 2026.1.1 runtime needs,
+# yet segfaulted at the first exl3_linear submit inside the runtime's
+# setCompileTimeInfoIfNeeded — internal struct-layout drift at the host<->runtime
+# ABI boundary that symbol tables cannot see (canary c, 2026-11-28; see
+# docs/vllm-0.31-toolchain-blocker.md). This stage uses intel/oneapi:2026.2.0-devel
+# (icpx 2026.2.0, same libsycl.so.9 SONAME) as the next attempt.
 # The 2025.3 tree (from the 0.26 base) stays in the image for 0.26-world builds.
 FROM intel/llm-scaler-vllm:0.26.0-b2@sha256:52218ad85513ab6686d4c090c83c2bd8c5b02423c63aa4dabd41837fe641fe3b AS oneapi-compiler
-FROM docker.io/intel/oneapi:2026.1.0-devel-ubuntu22.04 AS oneapi-2026
+FROM docker.io/intel/oneapi:2026.2.0-devel-ubuntu22.04 AS oneapi-2026
 FROM intel/llm-scaler-vllm:0.31.0-b1-experimental@sha256:a397e04d66494637862b1927ee92ab4dd8b2f03f0dc9d359ec9536959a88e704
 COPY --from=oneapi-compiler /opt/intel/oneapi /opt/intel/oneapi
 COPY --from=oneapi-2026 /opt/intel/oneapi /opt/intel/oneapi-2026

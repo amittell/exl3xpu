@@ -1,4 +1,4 @@
-# vLLM 0.31 rebase: toolchain blocker (2026-11-28)
+# vLLM 0.31 rebase: toolchain blocker (2026-11-28 → 2026-11-29)
 
 The 0.31 re-pin (branch `vllm-0.31-rebase`) is **shelved, not abandoned**: the code
 and build recipe are complete and verified as far as possible without a matching
@@ -41,15 +41,22 @@ that binds to the 2026.1 runtime:
 | build 9 | icpx 2025.3, single-runtime relink (`NEEDED libsycl.so.9` only) | Load failed: 6 undefined sycl internals |
 | build 10 | icpx 2025.3 + `/opt/venv/include` wheel headers | Same 6 + 19 `ur*Exp@LIBUR_LOADER_0.12` undefined |
 | build 11 | **icpx 2026.1.0** (`intel/oneapi:2026.1.0-devel-ubuntu22.04`, true 2026.1 headers) linked against wheel `libsycl.so.9` (2026.1.1) | `ldd -r` clean; in-process probe green (`load_library`, 18 ops, single-runtime maps); **canary c segfaulted at first `exl3_linear` submit, inside the 2026.1.1 runtime's own kernel-info path** |
+| build 12 | **icpx 2026.2.0** (`intel/oneapi:2026.2.0-devel-ubuntu22.04`, 2026.2 headers; same `libsycl.so.9` SONAME) linked against wheel `libsycl.so.9` (2026.1.1) | Identical gates green (`ldd -r` 0 undefined, probe rt5 all green, single-runtime maps); **canary d segfaulted at the byte-identical location as canary c** |
 
 Build 11's pre-flight ABI gate compared exported symbols of the toolkit
 `libsycl.so.9` (2026.1.0) against the wheel's (2026.1.1): identical except one
 wheel-only addition (`modifiable_command_graph::get_id`) — the gate passed.
+Build 12's toolkit (2026.2.0) exports a larger superset-ish set (3758 unique
+demangled names vs the wheel's 3722, incl. new experimental IPC/signal-event
+APIs); the nm comparison is not the deciding gate anyway (it cannot see layout
+drift), and the `ldd -r` + in-process load + single-runtime-maps checks on
+build 12 all passed.
 
-### Canary c crash (2026-11-28, kebab-x5 B70)
+### Canary c crash (2026-11-28) and canary d crash (2026-11-29), kebab-x5 B70
 
-`torch.compile` completed (24.73 s), then the first `exl3_linear` submission
-segfaulted:
+`torch.compile` completed (24.73 s / 24.89 s respectively), then the first
+`exl3_linear` submission segfaulted, at the **same location in both canaries**
+(build 11 = icpx 2026.1.0, build 12 = icpx 2026.2.0):
 
 ```
 sycl::_V1::detail::DeviceKernelInfo::setCompileTimeInfoIfNeeded(CompileTimeKernelInfoTy const&)
@@ -60,28 +67,34 @@ sycl::_V1::queue::submit_with_event_impl(...) const
 exl3_linear(at::Tensor, ...)
 ```
 
-Interpretation: the 2026.1.0-compiled host code passes
-`SubmissionInfo`/`type_erased_cgfo_ty`/compile-time-kernel-info objects across the
-host↔runtime boundary, and their **internal struct layouts drifted between
-2026.1.0 and 2026.1.1**. Exported-symbol comparison cannot detect layout drift;
-the crash location (runtime kernel-info parsing at first ESIMD submit) is the
-expected signature. The cross-release bet (2026.1.0 headers ↔ 2026.1.1 runtime)
-is lost.
+Interpretation: host code compiled from either public header set passes
+`SubmissionInfo`/`type_erased_cgfo_ty`/compile-time-kernel-info objects across
+the host↔runtime boundary, and their **internal struct layouts differ from the
+2026.1.1 wheel runtime's**. Exported-symbol comparison cannot detect layout
+drift; the crash location (runtime kernel-info parsing at first ESIMD submit)
+is the expected signature. Both cross-release bets — 2026.1.0 headers ↔
+2026.1.1 runtime and 2026.2.0 headers ↔ 2026.1.1 runtime — are lost. No public
+compiler can build this `_C.so` until Intel ships the 2026.1.1-matching
+toolchain.
 
 ## Unblock conditions (any one)
 
 1. Intel ships a **2026.1.1-matching compiler** (toolkit image or headers
-   identical to `intel_sycl_rt-2026.1.1`), or
+   identical to `intel_sycl_rt-2026.1.1`) — note: neither 2026.1.0 nor 2026.2.0
+   qualifies (canaries c and d), or
 2. a next **Intel XPU vLLM base** (later `llm-scaler-vllm` tag) ships a
    self-consistent icpx + headers + runtime triple in-image, or
-3. the 2026.1.1 internal ABI turns out to differ from 2026.1.0 only where we can
-   shim it (evidence so far says no).
+3. the 2026.1.1 internal ABI turns out to be shimmable (evidence so far says
+   no: two independent public header sets fail at the same in-runtime
+   location).
 
-Recipe when unblocked: `docker/Dockerfile` already stages the 2026.1 toolkit via
-`COPY --from=intel/oneapi:…`, and `scripts/build_ext.sh` mode 3 selects it
-automatically (`/opt/intel/oneapi-2026` present → icpx 2026.1 + true headers +
-wheel-runtime link + forced `EXL3_NO_DNNL` + fail-loud `NEEDED` check). Swap the
-toolkit tag for the matching release, re-run the nm gate, build, and one canary.
+Recipe when unblocked: `docker/Dockerfile` stages the compiler toolkit via
+`COPY --from=docker.io/intel/oneapi:…` (current attempt: `2026.2.0-devel-ubuntu22.04`),
+and `scripts/build_ext.sh` mode 3 selects it automatically (`/opt/intel/oneapi-2026`
+present → latest `compiler/2026.*` tree + true headers + wheel-runtime link +
+forced `EXL3_NO_DNNL` + fail-loud `NEEDED` check). Swap the toolkit tag for the
+matching release, run the `ldd -r` + in-process load + single-runtime-maps gates
+build 11/12 used, then one canary (completion + tool-call check).
 
 ## Performance note (applies when the rebase lands)
 

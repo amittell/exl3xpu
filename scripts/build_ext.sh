@@ -54,9 +54,11 @@ SETVARS=/opt/intel/oneapi/setvars.sh
 CC_RPATH=/opt/intel/oneapi/compiler/2025.3/lib
 SYCL_INC=""
 if [ -d $TK ]; then
-  TKCOMP=$TK/compiler/2026.1
+  TKCOMP=$(ls -d $TK/compiler/2026.* 2>/dev/null | sort -V | tail -1)
+  [ -n "$TKCOMP" ] || { echo "build_ext.sh: $TK present but no $TK/compiler/2026.* tree" >&2; exit 1; }
   [ -f $TK/setvars.sh ] || { echo "build_ext.sh: $TK present but no $TK/setvars.sh" >&2; exit 1; }
   [ -f $TKCOMP/include/sycl/sycl.hpp ] || { echo "build_ext.sh: no $TKCOMP/include/sycl/sycl.hpp (unexpected toolkit layout)" >&2; exit 1; }
+  echo "build_ext.sh: toolkit compiler: $TKCOMP"
   SETVARS=$TK/setvars.sh
   SYCL_INC="-I$TKCOMP/include"
   [ -d $TK/unified-runtime/include ] && SYCL_INC="$SYCL_INC -I$TK/unified-runtime/include"
