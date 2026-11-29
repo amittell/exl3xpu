@@ -73,9 +73,51 @@ the host↔runtime boundary, and their **internal struct layouts differ from the
 2026.1.1 wheel runtime's**. Exported-symbol comparison cannot detect layout
 drift; the crash location (runtime kernel-info parsing at first ESIMD submit)
 is the expected signature. Both cross-release bets — 2026.1.0 headers ↔
-2026.1.1 runtime and 2026.2.0 headers ↔ 2026.1.1 runtime — are lost. No public
-compiler can build this `_C.so` until Intel ships the 2026.1.1-matching
-toolchain.
+2026.1.1 runtime and 2026.2.0 headers ↔ 2026.1.1 runtime — are lost. The
+2026.1.1 compiler was never publicly released (Docker Hub carries only
+`2026.1.0-devel` and `2026.2.0-devel`), but its **source state is public**
+and was identified on 2026-11-29 — build 13 below.
+
+## Build 13: matching source state identified — self-built toolchain (in progress)
+
+The `intel_sycl_rt-2026.1.1` wheel runtime self-declares its build as
+`2026.1.1.20260724` (strings evidence). Querying the SYCL release line
+`sycl-rel-7_1` for commits up to 2026-07-25, the newest commit before the
+build is `59bccf316708d4026291cf9cbfd9c2a4e185fe18` (committer 2026-07-13,
+`[SYCL][7.0.0] Disable PRE_RELEASE (#22613)`) — the SYCL 7.0.0 GA state.
+Zero commits landed on that line between 07-13 and the 07-24 build (the
+first 7.1 cherry-picks landed 07-30, post-build; the `v7.0.0` tag
+`f6de1a6d` is a *child* of `59bccf31`, committer 08-21, so the tag is also
+post-build). The wheel runtime therefore equals source state `59bccf31` ±0
+commits — the only public state that exactly matches it. This also explains
+canaries c and d as source-state drift: c (icpx 2026.1.0, built 06-14/17)
+was ~4 weeks of pre-GA 7.0 drift; d (icpx 2026.2.0, built 10-01) is a full
+minor release of 7.1-line drift (≥ v7.1.1, 09-15).
+
+Build 13 compiles `icpx`/`dpclang++` from `59bccf31` on kebab-x5 with
+Intel's CI recipe (`devops/workflows/sycl-linux-build.yml` @
+`sycl-rel-7_1`: `configure.py … --ci-defaults --use-zstd --native_cpu`,
+ccache, `-DSYCL_UR_FORCE_FETCH_LEVEL_ZERO=ON`, target `sycl-toolchain`),
+capped at 24 cores / 80 GB to protect the production lane. Documented
+deviations: the CI build image
+`ghcr.io/intel/llvm/ubuntu2404_intel_drivers:alldeps` is a **private** GHCR
+repo (anonymous pull → `UNAUTHORIZED`), so `ubuntu:24.04` + apt build deps
+substitute (the bare image additionally needs `autoconf/automake/libtool`
+for UMF's static hwloc fetch, which failed attempt 1 of the build); and
+`--cuda` is dropped (no CUDA stubs; an XPU-only build does not need the CUDA
+offload component).
+
+Pipeline: (a) **differential gate** — a trivial lambda-handler
+`queue.submit` probe (the exact crash path: CGFO invoker →
+`submit_impl` → `setCompileTimeInfoIfNeeded`) compiled with the self-built
+compiler and linked against the **wheel's** `libsycl.so.9`, run on the B70
+inside the 0.31 image without stopping the lane — `PROBE_OK` = layouts
+match, segfault = mismatch; (b) rebuild `_C.so` with the self-built
+headers/driver (`scripts/build_ext.sh` mode 4, `EXL3_NO_DNNL=1`,
+wheel-runtime link) plus the three static gates (NEEDED single
+`libsycl.so.9`, `ldd -r` zero undefined, in-image `probe_rt5`
+load/ops/runtime-map); (c) canary e, requiring fresh lane-stop
+authorization.
 
 ## Unblock conditions (any one)
 
@@ -86,7 +128,9 @@ toolchain.
    self-consistent icpx + headers + runtime triple in-image, or
 3. the 2026.1.1 internal ABI turns out to be shimmable (evidence so far says
    no: two independent public header sets fail at the same in-runtime
-   location).
+   location), or
+4. the self-built compiler from the matching source state (build 13,
+   `59bccf31`, in progress) passes the differential submit gate.
 
 Recipe when unblocked: `docker/Dockerfile` stages the compiler toolkit via
 `COPY --from=docker.io/intel/oneapi:…` (current attempt: `2026.2.0-devel-ubuntu22.04`),
