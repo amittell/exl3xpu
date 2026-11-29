@@ -467,7 +467,10 @@ the probe phase wedged the production lane engine.**
 - **Recovery (user authorized 11:29 EST):** `systemctl --user restart
   kebab-x5-b70-exl3`. Wedged container stopped (SIGKILL at the 90 s
   timeout), new container active (running) since 11:33:06 EST (16:33:06
-  UTC). Warmup completion + baseline re-capture in progress.
+  UTC). Lane fully restored 11:37 EST (health 200; warmup completion
+  "Say OK" → "OK" in 9.5 s, system_fingerprint `vllm-0.26.1.dev0+g568afb3a1`);
+  greedy baseline re-captured 5/5 (arithmetic check 17×23 = 391 ✓);
+  saved at `docs/baselines/baseline-0.26-20261129.jsonl`.
 
 **Lessons.** (1) Lane health checks must include a timed completion, not
 just `/health`. (2) A killed probe process does not abort a queued GPU job —
