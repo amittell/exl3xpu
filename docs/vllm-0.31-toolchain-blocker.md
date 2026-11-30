@@ -9,6 +9,16 @@ lane-stop authorization. Until then the lane runs the proven 0.26
 image, where mamba #50729 is already active (barrier overlay), so
 there is no correctness gap.
 
+**2026-11-29 update — lane now serves 0.33.** The production B70
+lane pivoted to the from-public-sources 0.33 world: build 14 image
+`local/b70-qwen38-vllm:direct-xpu-development` passed GPU
+qualification on the B70 (qual attempt 4, 5/5 exact greedy baseline
+match, all gates) and was flipped into `kebab-x5-b70-exl3` at
+21:15 EST, verified serving at 21:17 EST (fingerprint
+`vllm-0.33.0-a4d3c165`). Details in the final section. The 0.31
+re-pin itself remains parked pending canary e; the 0.31/2025.9
+toolchain dead end stands as measured.
+
 ## Why 0.31 needs a special build
 
 `csrc/exl3_ops.sycl` compiles to `exl3xpu/_C.so`, a torch custom-op library whose
@@ -644,3 +654,96 @@ passed (attempt 2: init+load+graphs; attempt 3: full boot, warmup, 5/5
 completions). The remaining GATE4 run is now a fair same-template
 comparison. Candidate remains `CANDIDATE_UNQUALIFIED` until GATE4+GATE5
 pass in one live run.
+
+## Attempt 4: ALL gates pass — lane flipped to 0.33 (Nov 29, 21:04–21:17 EST)
+
+Fresh authorization 15:04 EST ("stop, qualify, and flip to 0.33 on
+pass"); executed 21:05 EST after a 6-hour gap with a clean pre-flight
+(lane active 6 h, health 200, timed completion OK, no new xe/dmesg
+entries since the known 11:30/12:32 EST teardown records).
+
+- **GATE0** — 0.26 lane stopped; GPU-drain settled at 10 s (xe refcnt
+  2 stable across the sample window; old container gone).
+- **GATE1** — candidate `b70-qual-033` launched 02:05:51 UTC (container
+  `cde63c2e…`, 127.0.0.1:8093→8100) with the reference v7 argv
+  (fp8 KV, 0.965 util, MTP spec decode, thinking disabled via
+  `--default-chat-template-kwargs '{"enable_thinking":false}'` — the
+  attempt-3 fix).
+- **GATE2** — health 200 after 120 s. KV 10.65 GiB / 296,125 tokens
+  (1.13× concurrency at 262,144 context); FULL graphs 2/2 + prefill
+  10/10; `B70_COMPLETE_COW_READY` (17 selected views, native sha
+  `cf7a8c14…`, patch sha `b30646e3…`).
+- **GATE3** — first completion OK, no segfault (the historical failure
+  path is the first EXL3 kernel submit).
+- **GATE4** — **5/5 exact** vs the 0.26 greedy baseline (the first
+  fair same-template comparison); zero errors:
+
+  | i | prompt | 0.26 elapsed | 0.33 elapsed | exact |
+  |---|--------|--------------|--------------|-------|
+  | 0 | SYCL workgroup expl. | 0.66 s | 0.63 s | ✓ |
+  | 1 | Fibonacci | 1.87 s | 1.77 s | ✓ |
+  | 2 | arith 17×23 → "391" | 0.14 s | 0.13 s | ✓ |
+  | 3 | quantized embedding expl. | 0.75 s | 0.71 s | ✓ |
+  | 4 | is_palindrome Python | 1.16 s | 1.10 s | ✓ |
+
+  No fp8-vs-bf16 KV greedy divergence on this model; 0.33 marginally
+  faster on every row (MTP spec decode).
+- **GATE5** — repeat "391" completion, `/v1/models`, `sudo dmesg`
+  delta: pass. Script verdict: `ALL GATES PASS — candidate qualified`.
+
+### Lane flip (21:15 EST)
+
+The unit file is GPUFarm-owned and delegates to
+`/opt/kebab-x5-b70/scripts/b70_serve.sh`, so the flip replaced the
+recipe inside that script (unit untouched). Backup:
+`b70_serve.sh.bak-0.26-20261130`. The new script keeps every
+integrity gate (hostname, BDF 8086:e223, xe bind, single
+card/render node, full 18-file weight-pin block — spliced
+byte-identical from the live original after a transcription mismatch
+on the vocab.json hash was caught by the pin diff) and swaps:
+
+- image → `local/b70-qwen38-vllm:direct-xpu-development` (build 14,
+  `sha256:8f59238f…`);
+- argv → plain `serve /models` with the reference v7 set (the same
+  51-element array validated in the qual run);
+- env → the candidate's set (`VLLM_WORKER_MULTIPROC_METHOD=spawn`,
+  EXL3 draft-vocab/m04/flag envs, `ZE_AFFINITY_MASK=0`);
+- dropped: the b70fix accepted-count plugin (the 0.33 world carries
+  its own in-image B70 hooks) and OTEL span export (reference v7
+  omits it; restore as a separate config change after fleet signoff).
+
+Qual container removed, GPU drained, `systemctl --user start` at
+02:15:33 UTC.
+
+### Post-flip verification (21:17 EST)
+
+- health 200 after 115 s; container `gpufarm-x5-b70-exl3` up on
+  `local/b70-qwen38-vllm:direct-xpu-development`;
+- timed "Say OK" → "OK" in **0.115 s**;
+- `system_fingerprint = vllm-0.33.0-a4d3c165` (was
+  `vllm-0.26.1.dev0+g568afb3a1.d20260907-590051eb`);
+- `/v1/models` ✓ (qwen3.8-27b-exl3-b70, max_model_len 262144);
+- KV 296,125 tokens / 1.13×; FULL graphs 2/2; `B70_COMPLETE_COW_READY`;
+- dmesg clean since the flip (no new xe CAT/reset entries).
+
+### Production behavior deltas (0.26 → 0.33)
+
+- fingerprint vllm-0.26.1.dev0 → **vllm-0.33.0-a4d3c165**;
+- KV cache bf16 → **fp8** (10.65 GiB / 296,125 tokens);
+- no spec decode → **MTP 3-token** speculative decoding;
+- tool-call parser `qwen3_coder` → **`qwen3_xml`**;
+- **`max_new_tokens` capped at 16384** via `--override-generation-config`;
+- block-size 1792, `--scheduler-reserve-full-isl --watermark 0.0`,
+  FULL_DECODE_ONLY cudagraphs (reference v7 scheduling);
+- OTEL span export **removed** (restore pending);
+- thinking disabled via template kwargs, matching the 0.26 lane.
+
+**Rollback:** `sudo cp /opt/kebab-x5-b70/scripts/b70_serve.sh.bak-0.26-20261130 /opt/kebab-x5-b70/scripts/b70_serve.sh && systemctl --user restart kebab-x5-b70-exl3` (the 0.26 image and b70fix plugin are untouched).
+
+**State.** The lane serves 0.33/2026.2.0 in production as of 21:15
+EST Nov 29. The 0.31 rebase branch stays parked (canary e). The
+candidate image's `CANDIDATE_UNQUALIFIED` label was baked at build
+time and cannot change without a rebuild; this section plus
+`docs/baselines/baseline-0.33-20261129.jsonl` (persisted on kebab-x5
+at `/home/alexm/direct-xpu/baseline-0.33-20261129.jsonl`) is the
+qualification record.
